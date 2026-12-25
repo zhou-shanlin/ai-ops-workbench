@@ -81,6 +81,16 @@ export async function listOrders(filters: OrderQueryFilters = {}): Promise<{
   const rows = await prisma.order.findMany({
     where,
     orderBy: { createdAt: "desc" },
+    select: {
+      id: true,
+      orderNo: true,
+      region: true,
+      merchant: true,
+      amount: true,
+      status: true,
+      issueType: true,
+      createdAt: true,
+    },
   });
 
   const items: OrderRecord[] = rows.map((r) => ({

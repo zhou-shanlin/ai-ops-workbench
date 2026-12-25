@@ -47,7 +47,7 @@ export function OrdersVirtualTable() {
   }>({
     queryKey,
     placeholderData: keepPreviousData,
-    staleTime: 30_000,
+    staleTime: 60_000,
     queryFn: async () => {
       const params = new URLSearchParams({ region, status, keyword: debouncedKeyword });
       const res = await fetch(`/api/orders?${params.toString()}`);

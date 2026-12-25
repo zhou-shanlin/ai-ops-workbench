@@ -18,6 +18,7 @@ export function ApprovalsPanel() {
 
   const { data, isLoading } = useQuery<{ items: ApprovalRecord[] }>({
     queryKey: ["approvals"],
+    staleTime: 60_000,
     queryFn: async () => {
       const res = await fetch("/api/approvals");
       if (!res.ok) throw new Error("获取审批单失败");

@@ -71,6 +71,42 @@ export default function HomePage() {
     };
   }, [router, setUser]);
 
+  // 登录后静默预取订单台与审批中心数据，切换 Tab 实现 0ms 秒开
+  const prefetchTabData = (tabId: NavTab) => {
+    if (!user) return;
+    if (tabId === "orders") {
+      queryClient.prefetchQuery({
+        queryKey: ["orders", "ALL", "ALL", ""],
+        staleTime: 60_000,
+        queryFn: async () => {
+          const res = await fetch("/api/orders?region=ALL&status=ALL&keyword=");
+          if (!res.ok) throw new Error("预取订单失败");
+          return res.json();
+        },
+      });
+    } else if (tabId === "approvals" && role !== "VIEWER") {
+      queryClient.prefetchQuery({
+        queryKey: ["approvals"],
+        staleTime: 60_000,
+        queryFn: async () => {
+          const res = await fetch("/api/approvals");
+          if (!res.ok) throw new Error("预取审批单失败");
+          return res.json();
+        },
+      });
+    }
+  };
+
+  useEffect(() => {
+    if (!user) return;
+    const timer = setTimeout(() => {
+      prefetchTabData("orders");
+      if (role !== "VIEWER") prefetchTabData("approvals");
+    }, 300);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id, role]);
+
   // 切换为无权访问审批中心的只读角色时，自动切回 AI Copilot
   useEffect(() => {
     if (user && !visibleNavItems.some((item) => item.id === activeTab)) {
@@ -121,6 +157,7 @@ export default function HomePage() {
               <button
                 key={item.id}
                 type="button"
+                onMouseEnter={() => prefetchTabData(item.id)}
                 onClick={() => setActiveTab(item.id)}
                 className={cn(
                   "flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left transition-colors",
