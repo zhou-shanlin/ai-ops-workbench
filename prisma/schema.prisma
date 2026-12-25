@@ -1,0 +1,92 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  ADMIN
+  OPERATOR
+  VIEWER
+}
+
+enum OrderStatus {
+  NORMAL
+  ABNORMAL
+  REFUNDING
+  RESOLVED
+}
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+model User {
+  id        String        @id @default(cuid())
+  email     String        @unique
+  name      String
+  role      Role          @default(OPERATOR)
+  createdAt DateTime      @default(now())
+  sessions  ChatSession[]
+}
+
+model Order {
+  id         String      @id @default(cuid())
+  orderNo    String      @unique
+  region     String
+  merchant   String
+  amount     Float
+  status     OrderStatus @default(NORMAL)
+  issueType  String?
+  createdAt  DateTime    @default(now())
+  updatedAt  DateTime    @updatedAt
+  approvals  Approval[]
+
+  @@index([region, status])
+  @@index([createdAt])
+}
+
+model Approval {
+  id         String         @id @default(cuid())
+  title      String
+  reason     String
+  amount     Float
+  status     ApprovalStatus @default(PENDING)
+  orderNo    String?
+  orderId    String?
+  order      Order?         @relation(fields: [orderId], references: [id])
+  createdBy  String
+  createdAt  DateTime       @default(now())
+  updatedAt  DateTime       @updatedAt
+
+  @@index([status])
+  @@index([createdAt])
+}
+
+model ChatSession {
+  id        String        @id @default(cuid())
+  title     String
+  userId    String?
+  user      User?         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime      @default(now())
+  messages  ChatMessage[]
+
+  @@index([userId, createdAt])
+}
+
+model ChatMessage {
+  id        String      @id @default(cuid())
+  sessionId String
+  session   ChatSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  role      String
+  content   String
+  toolData  Json?
+  createdAt DateTime    @default(now())
+
+  @@index([sessionId, createdAt])
+}
