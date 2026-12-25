@@ -183,7 +183,7 @@ export default function HomePage() {
           </div>
         </header>
 
-        <main className="min-h-0 flex-1 overflow-auto p-5">
+        <main className="min-h-0 flex-1 overflow-auto p-5 pb-14">
           {activeTab === "copilot" && <AiCopilot key={user?.id ?? "guest"} />}
           {activeTab === "orders" && <OrdersVirtualTable />}
           {activeTab === "approvals" && role !== "VIEWER" && <ApprovalsPanel />}
