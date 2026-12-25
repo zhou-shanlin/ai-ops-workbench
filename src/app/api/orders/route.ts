@@ -9,6 +9,11 @@ const patchOrderSchema = z.object({
 });
 
 export async function GET(req: NextRequest) {
+  const user = await getCurrentUser();
+  if (!user) {
+    return NextResponse.json({ error: "未登录" }, { status: 401 });
+  }
+
   const { searchParams } = new URL(req.url);
   const result = await listOrders({
     region: searchParams.get("region") || "ALL",

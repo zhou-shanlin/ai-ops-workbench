@@ -44,5 +44,6 @@ next-env.d.ts
 /test-results/
 /playwright-report/
 
-# local personal handoff notes
+# local personal handoff notes & resumes
 PROJECT_CONTEXT.md
+*.docx

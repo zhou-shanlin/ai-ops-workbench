@@ -9,6 +9,7 @@
     "lint": "eslint",
     "test": "vitest run src",
     "test:e2e": "playwright test",
+    "perf": "node scripts/perf-check.mjs",
     "postinstall": "prisma generate",
     "db:generate": "prisma generate",
     "db:push": "prisma db push",

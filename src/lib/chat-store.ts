@@ -209,3 +209,17 @@ export async function deleteChatSession(sessionId: string, userId: string): Prom
   });
   return result.count > 0;
 }
+
+export async function clearChatSessions(userId: string): Promise<number> {
+  if (!isDatabaseConfigured()) {
+    const list = getMockSessions();
+    const before = list.length;
+    globalChatStore.__mockChatSessions = list.filter((s) => s.userId !== userId);
+    return before - globalChatStore.__mockChatSessions.length;
+  }
+
+  const result = await getPrisma().chatSession.deleteMany({
+    where: { userId },
+  });
+  return result.count;
+}

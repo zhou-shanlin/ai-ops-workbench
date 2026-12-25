@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Bot,
@@ -40,12 +40,24 @@ type ToolArtifact =
   | { type: "order_table"; title: string; orders: OrderRecord[] }
   | { type: "approval_draft"; draft: ApprovalDraft; submitted?: boolean };
 
+interface ChatMetrics {
+  ttftMs: number;
+  totalMs: number;
+  toolCalls: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  model?: string;
+  provider?: "openai" | "mock";
+}
+
 interface ChatMessageItem {
   id: string;
   role: "user" | "assistant";
   content: string;
   statusLabel?: string;
   artifacts: ToolArtifact[];
+  metrics?: ChatMetrics;
 }
 
 const QUICK_PROMPTS = [
@@ -220,9 +232,30 @@ export function AiCopilot() {
   const [messages, setMessages] = useState<ChatMessageItem[]>([WELCOME_MESSAGE]);
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
   const [runtimeTag, setRuntimeTag] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const readerRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
+  const messagesScrollRef = useRef<HTMLDivElement | null>(null);
   const msgSeqRef = useRef(0);
+
+  // 组件卸载（如切换左侧 Tab）时主动中断进行中的 SSE 流，避免后台空跑与内存泄漏
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      readerRef.current?.cancel().catch(() => {});
+    };
+  }, []);
+
+  // 流式输出或新增消息时，仅在用户靠近底部时自动跟随滚动（不打断手动上翻阅读）
+  useEffect(() => {
+    const el = messagesScrollRef.current;
+    if (!el) return;
+    const distanceToBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceToBottom < 180) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [messages]);
 
   const { data: sessionsData } = useQuery<{ items: ChatSessionSummary[] }>({
     queryKey: ["chat-sessions"],
@@ -245,6 +278,20 @@ export function AiCopilot() {
         setActiveSessionId(null);
         setMessages([WELCOME_MESSAGE]);
       }
+    },
+  });
+
+  const clearSessionsMutation = useMutation({
+    mutationFn: async () => {
+      const res = await fetch("/api/sessions", { method: "DELETE" });
+      if (!res.ok) throw new Error("清空历史会话失败");
+      return res.json();
+    },
+    onSuccess: () => {
+      setConfirmClear(false);
+      setActiveSessionId(null);
+      setMessages([WELCOME_MESSAGE]);
+      queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
     },
   });
 
@@ -312,6 +359,7 @@ export function AiCopilot() {
 
     const controller = new AbortController();
     abortRef.current = controller;
+    let manuallyStopped = false;
 
     try {
       const res = await fetch("/api/chat", {
@@ -325,21 +373,36 @@ export function AiCopilot() {
         signal: controller.signal,
       });
 
-      if (!res.ok || !res.body) throw new Error("AI 接口响应失败");
+      if (!res.ok || !res.body) {
+        const errPayload = await res.json().catch(() => null);
+        throw new Error(errPayload?.error || `AI 接口响应失败（HTTP ${res.status}）`);
+      }
 
       const reader = res.body.getReader();
+      readerRef.current = reader;
       const decoder = new TextDecoder();
       let buffer = "";
 
       while (true) {
+        if (controller.signal.aborted) {
+          manuallyStopped = true;
+          break;
+        }
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done || controller.signal.aborted) {
+          if (controller.signal.aborted) manuallyStopped = true;
+          break;
+        }
         buffer += decoder.decode(value, { stream: true });
 
         const blocks = buffer.split("\n\n");
         buffer = blocks.pop() ?? "";
 
         for (const block of blocks) {
+          if (controller.signal.aborted) {
+            manuallyStopped = true;
+            break;
+          }
           const lines = block.split("\n");
           const eventLine = lines.find((l) => l.startsWith("event: "));
           const dataLine = lines.find((l) => l.startsWith("data: "));
@@ -361,7 +424,17 @@ export function AiCopilot() {
                 return { ...msg, statusLabel: undefined, content: msg.content + payload.delta };
               }
               if (eventName === "done") {
-                return { ...msg, statusLabel: undefined };
+                return {
+                  ...msg,
+                  statusLabel: undefined,
+                  metrics: payload?.metrics
+                    ? {
+                        ...payload.metrics,
+                        model: payload.model,
+                        provider: payload.provider,
+                      }
+                    : msg.metrics,
+                };
               }
               return msg;
             }),
@@ -381,16 +454,8 @@ export function AiCopilot() {
           }
         }
       }
-    } catch (err) {
-      if ((err as Error).name !== "AbortError") {
-        setMessages((prev) =>
-          prev.map((msg) =>
-            msg.id === assistantId
-              ? { ...msg, statusLabel: undefined, content: msg.content + "\n（流式连接中断）" }
-              : msg,
-          ),
-        );
-      } else {
+
+      if (manuallyStopped) {
         setMessages((prev) =>
           prev.map((msg) =>
             msg.id === assistantId
@@ -398,8 +463,30 @@ export function AiCopilot() {
               : msg,
           ),
         );
+        queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+      }
+    } catch (err) {
+      if (controller.signal.aborted || (err as Error).name === "AbortError") {
+        setMessages((prev) =>
+          prev.map((msg) =>
+            msg.id === assistantId
+              ? { ...msg, statusLabel: undefined, content: msg.content + "\n（已手动停止生成）" }
+              : msg,
+          ),
+        );
+        queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+      } else {
+        const reason = err instanceof Error && err.message ? err.message : "流式连接中断";
+        setMessages((prev) =>
+          prev.map((msg) =>
+            msg.id === assistantId
+              ? { ...msg, statusLabel: undefined, content: msg.content + `\n（${reason}）` }
+              : msg,
+          ),
+        );
       }
     } finally {
+      readerRef.current = null;
       setStreaming(false);
       abortRef.current = null;
     }
@@ -478,11 +565,48 @@ export function AiCopilot() {
             })
           )}
         </div>
+
+        {sessions.length > 0 && (
+          <div className="border-t border-slate-200 p-2">
+            {confirmClear ? (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={streaming || clearSessionsMutation.isPending}
+                  onClick={() => clearSessionsMutation.mutate()}
+                  className="flex-1 rounded-lg bg-rose-600 px-2 py-1.5 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+                >
+                  {clearSessionsMutation.isPending ? "清空中..." : "确认清空"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmClear(false)}
+                  className="rounded-lg border border-slate-200 px-2 py-1.5 text-xs text-slate-600 hover:bg-slate-50"
+                >
+                  取消
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={streaming}
+                onClick={() => setConfirmClear(true)}
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-500 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                清空历史记录 ({sessions.length})
+              </button>
+            )}
+          </div>
+        )}
       </aside>
 
       {/* 主对话区域 */}
       <div className="flex min-w-0 flex-1 flex-col gap-4">
-        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+        <div
+          ref={messagesScrollRef}
+          className="min-h-0 flex-1 space-y-4 overflow-y-auto rounded-xl border border-slate-200 bg-white p-4 shadow-xs"
+        >
           {loadingSession && (
             <div className="flex items-center justify-center gap-2 py-10 text-xs text-slate-400">
               <Loader2 className="h-4 w-4 animate-spin" />
@@ -571,6 +695,23 @@ export function AiCopilot() {
                   {msg.content}
                 </div>
               )}
+
+              {msg.metrics && (
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-slate-100 pt-2 text-[11px] text-slate-400">
+                  <span>
+                    模型：{msg.metrics.provider === "openai" ? msg.metrics.model : "Mock 降级"}
+                  </span>
+                  <span>TTFT：{msg.metrics.ttftMs}ms</span>
+                  <span>总耗时：{(msg.metrics.totalMs / 1000).toFixed(2)}s</span>
+                  {msg.metrics.toolCalls > 0 && <span>工具调用：{msg.metrics.toolCalls} 次</span>}
+                  {msg.metrics.totalTokens > 0 && (
+                    <span>
+                      Tokens：{msg.metrics.totalTokens}（入 {msg.metrics.promptTokens} / 出{" "}
+                      {msg.metrics.completionTokens}）
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         ))}
@@ -614,8 +755,12 @@ export function AiCopilot() {
           />
           {streaming ? (
             <button
+              key="stop-btn"
               type="button"
-              onClick={() => abortRef.current?.abort()}
+              onClick={() => {
+                abortRef.current?.abort();
+                readerRef.current?.cancel().catch(() => {});
+              }}
               className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-4 py-2 text-sm font-medium text-white hover:bg-rose-700"
             >
               <Square className="h-3.5 w-3.5 fill-current" />
@@ -623,6 +768,7 @@ export function AiCopilot() {
             </button>
           ) : (
             <button
+              key="send-btn"
               type="submit"
               disabled={!input.trim()}
               className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50"

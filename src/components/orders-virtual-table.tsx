@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { RefreshCw, Search } from "lucide-react";
 import type { OrderRecord, OrderStatus } from "@/lib/mock-db";
@@ -29,6 +29,13 @@ export function OrdersVirtualTable() {
     return () => clearTimeout(timer);
   }, [keyword]);
 
+  // 切换筛选条件或搜索关键词时，滚动条复位到顶部，避免虚拟列表停留在旧偏移量
+  useEffect(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+    }
+  }, [region, status, debouncedKeyword]);
+
   const queryKey = useMemo(
     () => ["orders", region, status, debouncedKeyword],
     [region, status, debouncedKeyword],
@@ -39,6 +46,8 @@ export function OrdersVirtualTable() {
     items: OrderRecord[];
   }>({
     queryKey,
+    placeholderData: keepPreviousData,
+    staleTime: 30_000,
     queryFn: async () => {
       const params = new URLSearchParams({ region, status, keyword: debouncedKeyword });
       const res = await fetch(`/api/orders?${params.toString()}`);

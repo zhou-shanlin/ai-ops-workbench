@@ -1,6 +1,6 @@
 /**
  * 种子脚本：配好 Neon / Supabase 的 DATABASE_URL 后运行 `pnpm db:seed`
- * 将往 PostgreSQL 写入演示账号、1,000 条订单数据与 2 条初始审批单。
+ * 将往 PostgreSQL 写入演示账号、10,000 条订单数据与 2 条初始审批单（幂等补齐，不破坏已有记录）。
  */
 import { OrderStatus, PrismaClient } from "@prisma/client";
 
@@ -29,33 +29,42 @@ async function main() {
     create: { email: "viewer@demo.com", name: "只读访客", role: "VIEWER" },
   });
 
+  const TARGET_ORDER_COUNT = 10_000;
   const existingOrderCount = await prisma.order.count();
-  if (existingOrderCount === 0) {
+  if (existingOrderCount < TARGET_ORDER_COUNT) {
     const now = Date.now();
-    const orders = Array.from({ length: 1000 }, (_, i) => {
-      const mod = i % 10;
-      const status: OrderStatus =
-        mod === 0 || mod === 3
-          ? OrderStatus.ABNORMAL
-          : mod === 6
-            ? OrderStatus.REFUNDING
-            : mod === 9
-              ? OrderStatus.RESOLVED
-              : OrderStatus.NORMAL;
+    const BATCH_SIZE = 2000;
 
-      return {
-        orderNo: `ORD-2026-${String(100001 + i)}`,
-        region: REGIONS[i % REGIONS.length],
-        merchant: MERCHANTS[i % MERCHANTS.length],
-        amount: Number((58 + ((i * 43) % 1480) + ((i * 17) % 99) / 100).toFixed(2)),
-        status,
-        issueType: status === OrderStatus.NORMAL ? null : ISSUES[i % ISSUES.length],
-        createdAt: new Date(now - (i % 30) * 24 * 3600 * 1000 - (i % 24) * 1800 * 1000),
-      };
-    });
+    for (let start = 0; start < TARGET_ORDER_COUNT; start += BATCH_SIZE) {
+      const end = Math.min(start + BATCH_SIZE, TARGET_ORDER_COUNT);
+      const batch = Array.from({ length: end - start }, (_, offset) => {
+        const i = start + offset;
+        const mod = i % 10;
+        const status: OrderStatus =
+          mod === 0 || mod === 3
+            ? OrderStatus.ABNORMAL
+            : mod === 6
+              ? OrderStatus.REFUNDING
+              : mod === 9
+                ? OrderStatus.RESOLVED
+                : OrderStatus.NORMAL;
 
-    await prisma.order.createMany({ data: orders });
-    console.log("成功写入 1,000 条模拟订单数据。");
+        return {
+          orderNo: `ORD-2026-${String(100001 + i)}`,
+          region: REGIONS[i % REGIONS.length],
+          merchant: MERCHANTS[i % MERCHANTS.length],
+          amount: Number((58 + ((i * 43) % 1480) + ((i * 17) % 99) / 100).toFixed(2)),
+          status,
+          issueType: status === OrderStatus.NORMAL ? null : ISSUES[i % ISSUES.length],
+          createdAt: new Date(now - (i % 30) * 24 * 3600 * 1000 - (i % 24) * 1800 * 1000),
+        };
+      });
+
+      await prisma.order.createMany({ data: batch, skipDuplicates: true });
+    }
+
+    const finalCount = await prisma.order.count();
+    console.log(`订单数据已补齐：${existingOrderCount} -> ${finalCount} 条。`);
   } else {
     console.log(`已存在 ${existingOrderCount} 条订单，跳过订单初始化。`);
   }

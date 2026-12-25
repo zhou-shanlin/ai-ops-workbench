@@ -18,6 +18,7 @@ import {
   getTotalOrderCount,
   listTopAbnormalOrders,
 } from "@/lib/data-service";
+import { checkSlidingWindowRateLimit } from "@/lib/rate-limit";
 
 const chatRequestSchema = z.object({
   prompt: z.string().min(1).max(2000),
@@ -48,11 +49,19 @@ function sseChunk(event: string, data: unknown) {
 
 type SendFn = (event: string, data: unknown) => void;
 
+interface StreamMetricsCollector {
+  toolCalls: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+}
+
 async function runOpenAiStream(
   prompt: string,
   history: Array<{ role: "user" | "assistant"; content: string }>,
   send: SendFn,
   signal: AbortSignal,
+  metrics: StreamMetricsCollector,
 ) {
   const client = new OpenAI({
     apiKey: process.env.OPENAI_API_KEY,
@@ -78,6 +87,7 @@ async function runOpenAiStream(
         tools: AI_TOOLS,
         tool_choice: "auto",
         stream: true,
+        stream_options: { include_usage: true },
       },
       { signal },
     );
@@ -87,6 +97,13 @@ async function runOpenAiStream(
 
     for await (const chunk of completion) {
       if (signal.aborted) return;
+
+      if (chunk.usage) {
+        metrics.promptTokens += chunk.usage.prompt_tokens ?? 0;
+        metrics.completionTokens += chunk.usage.completion_tokens ?? 0;
+        metrics.totalTokens += chunk.usage.total_tokens ?? 0;
+      }
+
       const delta = chunk.choices[0]?.delta;
       if (!delta) continue;
 
@@ -123,6 +140,7 @@ async function runOpenAiStream(
 
     for (const tc of toolCalls) {
       if (signal.aborted) return;
+      metrics.toolCalls += 1;
 
       let parsedArgs: Record<string, unknown> = {};
       try {
@@ -155,6 +173,7 @@ async function runMockStream(
   dataSource: "postgres" | "mock",
   send: SendFn,
   signal: AbortSignal,
+  streamMetrics: StreamMetricsCollector,
 ) {
   const isBusinessQuery =
     /订单|异常|区域|大区|华南|华东|华北|西南|分析|统计|排查|审批|退款|赔付|起草|处理|图表|趋势|数据|商户/.test(
@@ -182,6 +201,7 @@ async function runMockStream(
   const regionLabel = targetRegion === "ALL" ? "全区" : `${targetRegion}区`;
   const wantsApproval = /审批|退款|赔付|起草|处理|补偿/.test(prompt);
 
+  streamMetrics.toolCalls += 1;
   send("tool_status", {
     tool: "query_region_metrics",
     label: `正在检索各区域订单与异常分布（数据源：${dataSource === "postgres" ? "PostgreSQL" : "本地 Mock"}）...`,
@@ -202,6 +222,7 @@ async function runMockStream(
   });
 
   if (dataSource === "mock") await sleep(200);
+  streamMetrics.toolCalls += 1;
   send("tool_status", {
     tool: "query_abnormal_orders",
     label: `正在拉取 ${regionLabel} Top 5 异常订单明细...`,
@@ -243,6 +264,7 @@ async function runMockStream(
   }
 
   if (wantsApproval) {
+    streamMetrics.toolCalls += 1;
     await sleep(200);
     send("tool_result", {
       type: "approval_draft",
@@ -263,6 +285,29 @@ export async function POST(req: NextRequest) {
       status: 401,
       headers: { "Content-Type": "application/json" },
     });
+  }
+
+  const clientIp =
+    req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+    req.headers.get("x-real-ip") ||
+    "local";
+  const rateLimit = checkSlidingWindowRateLimit(`${user.id}:${clientIp}`);
+  if (!rateLimit.allowed) {
+    return new Response(
+      JSON.stringify({
+        error: `请求过于频繁，请在 ${rateLimit.retryAfterSeconds} 秒后重试（每分钟上限 ${rateLimit.limit} 次）`,
+        retryAfterSeconds: rateLimit.retryAfterSeconds,
+      }),
+      {
+        status: 429,
+        headers: {
+          "Content-Type": "application/json",
+          "Retry-After": String(rateLimit.retryAfterSeconds),
+          "X-RateLimit-Limit": String(rateLimit.limit),
+          "X-RateLimit-Remaining": "0",
+        },
+      },
+    );
   }
 
   const body = await req.json().catch(() => null);
@@ -293,13 +338,25 @@ export async function POST(req: NextRequest) {
     content: prompt,
   });
 
+  const startedAt = Date.now();
+
   const stream = new ReadableStream({
     async start(controller) {
       let assistantContent = "";
+      let firstTokenAt: number | null = null;
       const collectedArtifacts: GenerativeUiArtifact[] = [];
+      const collector: StreamMetricsCollector = {
+        toolCalls: 0,
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+      };
 
       const send: SendFn = (event, data) => {
         if (event === "text_delta" && data && typeof (data as { delta?: string }).delta === "string") {
+          if (firstTokenAt === null) {
+            firstTokenAt = Date.now();
+          }
           assistantContent += (data as { delta: string }).delta;
         }
         if (event === "tool_result" && data) {
@@ -309,11 +366,24 @@ export async function POST(req: NextRequest) {
         controller.enqueue(encoder.encode(sseChunk(event, data)));
       };
 
+      const buildMetrics = () => {
+        const totalMs = Math.max(1, Date.now() - startedAt);
+        const ttftMs = firstTokenAt !== null ? Math.max(1, firstTokenAt - startedAt) : totalMs;
+        return {
+          ttftMs,
+          totalMs,
+          toolCalls: collector.toolCalls,
+          promptTokens: collector.promptTokens,
+          completionTokens: collector.completionTokens,
+          totalTokens: collector.totalTokens,
+        };
+      };
+
       try {
         if (isOpenAIConfigured()) {
-          await runOpenAiStream(prompt, history, send, req.signal);
+          await runOpenAiStream(prompt, history, send, req.signal, collector);
         } else {
-          await runMockStream(prompt, dataSource, send, req.signal);
+          await runMockStream(prompt, dataSource, send, req.signal, collector);
         }
 
         if (assistantContent.trim() || collectedArtifacts.length > 0) {
@@ -331,6 +401,7 @@ export async function POST(req: NextRequest) {
           source: dataSource,
           provider: runtime.provider,
           model: runtime.model,
+          metrics: buildMetrics(),
         });
       } catch (err) {
         if (!req.signal.aborted) {
@@ -342,6 +413,7 @@ export async function POST(req: NextRequest) {
             source: dataSource,
             provider: runtime.provider,
             model: runtime.model,
+            metrics: buildMetrics(),
           });
         }
       } finally {
@@ -355,6 +427,8 @@ export async function POST(req: NextRequest) {
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-cache, no-transform",
       Connection: "keep-alive",
+      "X-RateLimit-Limit": String(rateLimit.limit),
+      "X-RateLimit-Remaining": String(rateLimit.remaining),
     },
   });
 }
